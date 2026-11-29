@@ -30,27 +30,26 @@ def find_best_split(feature_vector, target_vector):
     order = np.argsort(feature_vector, kind="stable")
     values = feature_vector[order]
     cuts = np.flatnonzero(values[1:] > values[:-1]) + 1
-    if not cuts.size:
+    if cuts.size == 0:
         return np.empty(0), np.empty(0), None, None
 
     lower, upper = values[cuts - 1], values[cuts]
     thresholds = lower / 2 + upper / 2
-    # If the midpoint rounds down, the upper endpoint preserves the split.
     thresholds = np.where(thresholds > lower, thresholds, upper)
-    positives = np.cumsum(np.asarray(target_vector)[order] == 1)
-    n_left, n_right = cuts, len(values) - cuts
-    p_left = positives[cuts - 1]
-    p_right = positives[-1] - p_left
-    ginis = -2 * (p_left * (n_left - p_left) / n_left
-                  + p_right * (n_right - p_right) / n_right) / len(values)
+    positives = np.cumsum(np.asarray(target_vector)[order] == 1, dtype=float)
+    left_size, right_size = cuts, values.size - cuts
+    left_positive = positives[cuts - 1]
+    right_positive = positives[-1] - left_positive
+    left_impurity = left_positive * (left_size - left_positive) / left_size
+    right_impurity = right_positive * (right_size - right_positive) / right_size
+    ginis = -2 * (left_impurity + right_impurity) / values.size
     threshold_best, gini_best = _best_threshold(thresholds, ginis)
     return thresholds, ginis, threshold_best, gini_best
 
 
 def _best_threshold(thresholds, ginis):
-    if not thresholds.size:
+    if ginis.size == 0:
         return None, None
-    # Equal scores can differ by a floating-point rounding error.
     ties = np.isclose(ginis, ginis.max(), rtol=4 * np.finfo(float).eps, atol=0)
     best = np.flatnonzero(ties)[0]
     return thresholds[best], ginis[best]
@@ -79,6 +78,7 @@ class DecisionTree(ClassifierMixin, BaseEstimator):
             node["class"] = Counter(sub_y).most_common(1)[0][0]
             return
 
+        positive = sub_y == self.classes_[-1]
         feature_best, threshold_best, gini_best, split = None, None, None, None
         for feature in range(sub_X.shape[1]):
             feature_type = self.feature_types[feature]
@@ -88,16 +88,15 @@ class DecisionTree(ClassifierMixin, BaseEstimator):
                 feature_vector = sub_X[:, feature].astype(float, copy=False)
             elif feature_type == "categorical":
                 counts = Counter(sub_X[:, feature])
-                clicks = Counter(sub_X[sub_y == 1, feature])
-                sorted_categories = sorted(counts, key=lambda key: (clicks[key] / counts[key], key))
+                clicks = Counter(sub_X[positive, feature])
+                sorted_categories = sorted(counts, key=lambda key: clicks[key] / counts[key])
                 categories_map = {category: rank for rank, category in enumerate(sorted_categories)}
-
                 feature_vector = np.array([categories_map[x] for x in sub_X[:, feature]])
             else:
                 raise ValueError
 
-            thresholds, ginis, threshold, gini = find_best_split(feature_vector, sub_y)
-            if self._min_samples_leaf > 1 and threshold is not None:
+            thresholds, ginis, threshold, gini = find_best_split(feature_vector, positive)
+            if threshold is not None and self._min_samples_leaf > 1:
                 values = np.sort(feature_vector)
                 valid = ((thresholds > values[self._min_samples_leaf - 1])
                          & (thresholds <= values[-self._min_samples_leaf]))
@@ -113,9 +112,8 @@ class DecisionTree(ClassifierMixin, BaseEstimator):
                 if feature_type == "real":
                     threshold_best = threshold
                 elif feature_type == "categorical":
-                    threshold_best = [
-                        category for category, rank in categories_map.items() if rank < threshold
-                    ]
+                    threshold_best = [category for category, rank in categories_map.items()
+                                      if rank < threshold]
                 else:
                     raise ValueError
 
@@ -151,13 +149,13 @@ class DecisionTree(ClassifierMixin, BaseEstimator):
 
     def fit(self, X, y):
         X, y = np.asarray(X), np.asarray(y)
-        self._min_samples_split = self.min_samples_split or 2
-        self._min_samples_leaf = self.min_samples_leaf or 1
+        self.classes_ = np.unique(y)
+        self._min_samples_split = 2 if self.min_samples_split is None else self.min_samples_split
+        self._min_samples_leaf = 1 if self.min_samples_leaf is None else self.min_samples_leaf
         if isinstance(self._min_samples_split, (float, np.floating)):
             self._min_samples_split = max(2, int(np.ceil(self._min_samples_split * len(y))))
         if isinstance(self._min_samples_leaf, (float, np.floating)):
             self._min_samples_leaf = int(np.ceil(self._min_samples_leaf * len(y)))
-        self.classes_ = np.unique(y)
         self._tree = {}
         self._fit_node(X, y, self._tree)
         return self
